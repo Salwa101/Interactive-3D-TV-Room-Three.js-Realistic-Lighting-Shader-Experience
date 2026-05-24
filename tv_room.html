@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Three.js Interactive TV Room - Project 9</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #111; font-family: 'Segoe UI', sans-serif; }
+        #ui {
+            position: absolute; top: 20px; left: 20px; color: white;
+            background: rgba(0,0,0,0.7); padding: 15px; border-radius: 8px;
+            pointer-events: none; border: 1px solid #444; z-index: 10;
+            line-height: 1.8;
+        }
+        b { color: #00d4ff; }
+        #channel-display {
+            position: absolute; bottom: 20px; right: 20px;
+            color: white; background: rgba(0,0,0,0.7);
+            padding: 10px 18px; border-radius: 8px;
+            border: 1px solid #444; font-size: 14px;
+            z-index: 10; pointer-events: none;
+        }
+        #channel-display span { color: #ffcc00; font-weight: bold; }
+        #light-indicator {
+            position: absolute; top: 20px; right: 20px;
+            color: white; background: rgba(0,0,0,0.7);
+            padding: 10px 18px; border-radius: 8px;
+            border: 1px solid #444; font-size: 13px;
+            z-index: 10; pointer-events: none;
+        }
+        #light-indicator span { font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <b>Walkthrough:</b> Arrow Keys / WASD<br>
+        <b>Look Around:</b> Mouse Drag<br>
+        <b>Change Channel:</b> Click TV Screen<br>
+        <b>TV On/Off:</b> Double Click TV Screen<br>
+        <b>Change Light Color:</b> Press L<br>
+        <b>Dynamic Light:</b> Rotating Orb
+    </div>
+    <div id="channel-display">Channel: <span id="chan-num">1</span></div>
+    <div id="light-indicator">Light: <span id="light-color-name" style="color:#ffffff">White</span></div>
+
+    <!-- VERTEX SHADER: Phong lighting -->
+    <script id="vertexShader" type="x-shader/x-vertex">
+        varying vec2 vUv;
+        varying vec3 vNormal;
+        varying vec3 vWorldPosition;
+
+        void main() {
+            vUv = uv;
+            vNormal = normalize(normalMatrix * normal);
+            vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+            vWorldPosition = worldPosition.xyz;
+            gl_Position = projectionMatrix * viewMatrix * worldPosition;
+        }
+    </script>
+
+    <!-- FRAGMENT SHADER: ambient + diffuse + specular (Phong) -->
+    <script id="fragmentShader" type="x-shader/x-fragment">
+        uniform sampler2D uTexture;
+        uniform vec3 uLightPosition;
+        uniform vec3 uLightColor;
+        uniform float uShininess;
+        varying vec2 vUv;
+        varying vec3 vNormal;
+        varying vec3 vWorldPosition;
+
+        void main() {
+            vec3 texColor = texture2D(uTexture, vUv).rgb;
+            vec3 normal   = normalize(vNormal);
+            vec3 lightDir = normalize(uLightPosition - vWorldPosition);
+
+            // Ambient
+            vec3 ambient  = 0.3 * texColor;
+
+            // Diffuse
+            float diff    = max(dot(normal, lightDir), 0.0);
+            vec3 diffuse  = diff * uLightColor * texColor;
+
+            // Specular (Phong)
+            vec3 viewDir  = normalize(cameraPosition - vWorldPosition);
+            vec3 reflDir  = reflect(-lightDir, normal);
+            float spec    = pow(max(dot(viewDir, reflDir), 0.0), uShininess);
+            vec3 specular = spec * uLightColor * 0.4;
+
+            // Rim Light — edge glow effect
+            float rim     = 1.0 - max(dot(viewDir, normal), 0.0);
+            rim           = pow(rim, 3.0);
+            vec3 rimLight = rim * uLightColor * 0.3;
+
+            gl_FragColor  = vec4(ambient + diffuse + specular + rimLight, 1.0);
+        }
+    </script>
+
+    <!-- TV SCREEN SHADER: scanlines + vignette -->
+    <script id="tvVertShader" type="x-shader/x-vertex">
+        varying vec2 vUv;
+        void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+    </script>
+
+    <script id="tvFragShader" type="x-shader/x-fragment">
+        uniform sampler2D uTexture;
+        uniform float uTime;
+        uniform float uTvOn;
+        varying vec2 vUv;
+
+        void main() {
+            if (uTvOn < 0.5) {
+                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+            vec4 col = texture2D(uTexture, vUv);
+            // Scanline effect
+            float scan = sin(vUv.y * 400.0 + uTime * 4.0) * 0.03;
+            col.rgb -= scan;
+            // Vignette
+            vec2 uv2 = vUv * 2.0 - 1.0;
+            float vig = 1.0 - dot(uv2 * 0.35, uv2 * 0.35);
+            col.rgb *= vig * 1.2;
+            gl_FragColor = col;
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from './three.module.js';
+
+        // --- 1. SCENE SETUP ---
+        const scene    = new THREE.Scene();
+        const camera   = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.body.appendChild(renderer.domElement);
+
+        // Shadow Point Light (follows the orb)
+        const shadowLight = new THREE.PointLight(0xffffff, 1.0, 30);
+        shadowLight.castShadow = true;
+        shadowLight.shadow.mapSize.width  = 1024;
+        shadowLight.shadow.mapSize.height = 1024;
+        shadowLight.shadow.camera.near = 0.5;
+        shadowLight.shadow.camera.far  = 30;
+        scene.add(shadowLight);
+
+        // --- 2. TEXTURE LOADING ---
+        const loader   = new THREE.TextureLoader();
+        const woodTex  = loader.load('wood.jpg');
+        const wallTex  = loader.load('wall.jpg');
+        const floorTex = loader.load('floor.jpg');
+
+        floorTex.wrapS = floorTex.wrapT = THREE.RepeatWrapping;
+        floorTex.repeat.set(4, 4);
+        wallTex.wrapS  = wallTex.wrapT  = THREE.RepeatWrapping;
+        wallTex.repeat.set(2, 1);
+        woodTex.wrapS  = woodTex.wrapT  = THREE.RepeatWrapping;
+        woodTex.repeat.set(2, 1);
+
+        const screen1 = loader.load('screen1.jpg');
+        const screen2 = loader.load('screen2.jpg');
+        const screenTextures = [screen1, screen2];
+
+        // --- 3. LIGHT COLOR SYSTEM ---
+        const lightColors = [
+            { color: new THREE.Vector3(1.0, 1.0, 1.0), name: 'White',  hex: '#ffffff' },
+            { color: new THREE.Vector3(1.0, 0.3, 0.3), name: 'Red',    hex: '#ff4444' },
+            { color: new THREE.Vector3(0.3, 0.6, 1.0), name: 'Blue',   hex: '#4499ff' },
+            { color: new THREE.Vector3(0.3, 1.0, 0.4), name: 'Green',  hex: '#44ff66' },
+            { color: new THREE.Vector3(1.0, 0.8, 0.2), name: 'Yellow', hex: '#ffcc33' },
+        ];
+        let lightColorIdx = 0;
+        const lightPos    = new THREE.Vector3(0, 5, 0);
+
+        // --- 4. SHADER MATERIAL HELPERS ---
+        const vSrc   = document.getElementById('vertexShader').textContent;
+        const fSrc   = document.getElementById('fragmentShader').textContent;
+        const tvVSrc = document.getElementById('tvVertShader').textContent;
+        const tvFSrc = document.getElementById('tvFragShader').textContent;
+
+        function createShaderMat(tex, shininess = 32) {
+            return new THREE.ShaderMaterial({
+                uniforms: {
+                    uTexture:       { value: tex },
+                    uLightPosition: { value: lightPos },
+                    uLightColor:    { value: lightColors[0].color },
+                    uShininess:     { value: shininess }
+                },
+                vertexShader:   vSrc,
+                fragmentShader: fSrc
+            });
+        }
+
+        function createRoomMat(tex) {
+            const mat = createShaderMat(tex, 16);
+            mat.side  = THREE.DoubleSide;
+            return mat;
+        }
+
+        // TV screen shader
+        const tvScreenMat = new THREE.ShaderMaterial({
+            uniforms: {
+                uTexture: { value: screenTextures[0] },
+                uTime:    { value: 0.0 },
+                uTvOn:    { value: 1.0 }
+            },
+            vertexShader:   tvVSrc,
+            fragmentShader: tvFSrc
+        });
+
+        // --- 5. ROOM ---
+        const floor = new THREE.Mesh(new THREE.PlaneGeometry(20, 20), createRoomMat(floorTex));
+        floor.rotation.x = -Math.PI / 2;
+        floor.position.y = -2;
+        floor.receiveShadow = true;
+        scene.add(floor);
+
+        const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(20, 20), createRoomMat(wallTex));
+        ceiling.rotation.x = Math.PI / 2;
+        ceiling.position.y = 8;
+        scene.add(ceiling);
+
+        const wallMat  = createRoomMat(wallTex);
+        const backWall = new THREE.Mesh(new THREE.PlaneGeometry(20, 10), wallMat);
+        backWall.position.set(0, 3, -5);
+        backWall.receiveShadow = true;
+        scene.add(backWall);
+
+        const leftWall = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), wallMat);
+        leftWall.rotation.y = Math.PI / 2;
+        leftWall.position.set(-10, 3, 0);
+        leftWall.receiveShadow = true;
+        scene.add(leftWall);
+
+        const rightWall = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), wallMat);
+        rightWall.rotation.y = -Math.PI / 2;
+        rightWall.position.set(10, 3, 0);
+        rightWall.receiveShadow = true;
+        scene.add(rightWall);
+
+        // --- 6. TV STAND ---
+        const stand = new THREE.Mesh(new THREE.BoxGeometry(4, 1, 1.5), createShaderMat(woodTex, 64));
+        stand.position.set(0, -1.5, -3.5);
+        stand.castShadow    = true;
+        stand.receiveShadow = true;
+        scene.add(stand);
+
+        // Stand legs
+        [[-1.7,-2.1,-3.1],[1.7,-2.1,-3.1],[-1.7,-2.1,-3.9],[1.7,-2.1,-3.9]].forEach(([x,y,z]) => {
+            const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,0.5,8), createShaderMat(woodTex, 32));
+            leg.position.set(x, y, z);
+            leg.castShadow = true;
+            scene.add(leg);
+        });
+
+        // --- 7. TV ---
+        const tvFrame = new THREE.Mesh(new THREE.BoxGeometry(3.7, 2.2, 0.12), createShaderMat(woodTex, 128));
+        tvFrame.position.set(0, 0.2, -3.41);
+        tvFrame.castShadow    = true;
+        tvFrame.receiveShadow = true;
+        scene.add(tvFrame);
+
+        const tvScreen = new THREE.Mesh(new THREE.PlaneGeometry(3.3, 1.85), tvScreenMat);
+        tvScreen.position.set(0, 0.2, -3.34);
+        scene.add(tvScreen);
+
+        // --- 8. LIGHT ORB ---
+        const orbMat  = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        const lightOrb = new THREE.Mesh(new THREE.SphereGeometry(0.2), orbMat);
+        scene.add(lightOrb);
+
+        camera.position.set(0, 0.5, 6);
+
+        // --- 9. MOUSE LOOK ---
+        let mouseDown = false, lastX = 0, lastY = 0;
+        let yaw = 0, pitch = 0;
+
+        renderer.domElement.addEventListener('mousedown', e => {
+            mouseDown = true; lastX = e.clientX; lastY = e.clientY;
+        });
+        window.addEventListener('mouseup', () => mouseDown = false);
+        window.addEventListener('mousemove', e => {
+            if (!mouseDown) return;
+            yaw   -= (e.clientX - lastX) * 0.003;
+            pitch -= (e.clientY - lastY) * 0.003;
+            pitch  = Math.max(-Math.PI/3, Math.min(Math.PI/3, pitch));
+            lastX  = e.clientX; lastY = e.clientY;
+        });
+
+        // --- 10. KEYBOARD ---
+        const keys = {};
+        window.addEventListener('keydown', e => {
+            keys[e.code] = true;
+
+            if (e.code === 'KeyL') {
+                lightColorIdx = (lightColorIdx + 1) % lightColors.length;
+                const lc = lightColors[lightColorIdx];
+                scene.traverse(obj => {
+                    if (obj.material?.uniforms?.uLightColor) {
+                        obj.material.uniforms.uLightColor.value = lc.color;
+                    }
+                });
+                orbMat.color.setStyle(lc.hex);
+                const nameEl = document.getElementById('light-color-name');
+                nameEl.textContent = lc.name;
+                nameEl.style.color  = lc.hex;
+            }
+        });
+        window.addEventListener('keyup', e => keys[e.code] = false);
+
+        // --- 11. CLICK: change channel / double click: TV on/off ---
+        const raycaster = new THREE.Raycaster();
+        const mouse     = new THREE.Vector2();
+        let currentChan = 0;
+        let tvOn        = true;
+        let lastClickTime = 0;
+
+        window.addEventListener('click', e => {
+            mouse.x =  (e.clientX / window.innerWidth)  * 2 - 1;
+            mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+
+            if (raycaster.intersectObject(tvScreen).length > 0) {
+                const now = Date.now();
+
+                if (now - lastClickTime < 300) {
+                    tvOn = !tvOn;
+                    tvScreenMat.uniforms.uTvOn.value = tvOn ? 1.0 : 0.0;
+                } else {
+                    if (tvOn) {
+                        currentChan = (currentChan + 1) % screenTextures.length;
+                        tvScreenMat.uniforms.uTexture.value = screenTextures[currentChan];
+                        document.getElementById('chan-num').textContent = currentChan + 1;
+                    }
+                }
+                lastClickTime = now;
+            }
+        });
+
+        // --- 12. ANIMATION LOOP ---
+        const clock = new THREE.Clock();
+
+        function animate(time) {
+            requestAnimationFrame(animate);
+            const elapsed = clock.getElapsedTime();
+
+            const angle = time * 0.001;
+            const lx = Math.cos(angle) * 5;
+            const lz = Math.sin(angle * 2) * 3;
+            const ly = 3 + Math.sin(angle * 0.7) * 2;
+
+            lightPos.set(lx, ly, lz);
+            lightOrb.position.copy(lightPos);
+            shadowLight.position.copy(lightPos);
+
+            const pulse = 0.15 + Math.abs(Math.sin(elapsed * 1.5)) * 0.12;
+            lightOrb.scale.setScalar(pulse / 0.2);
+
+            const intensity = 0.6 + Math.abs(Math.sin(elapsed * 0.8)) * 0.4;
+            const currentLightColor = lightColors[lightColorIdx].color;
+            const dynColor = new THREE.Vector3(
+                currentLightColor.x * intensity,
+                currentLightColor.y * intensity,
+                currentLightColor.z * intensity
+            );
+
+            scene.traverse(obj => {
+                if (obj.material?.uniforms?.uLightPosition) {
+                    obj.material.uniforms.uLightPosition.value = lightPos;
+                    obj.material.uniforms.uLightColor.value = dynColor;
+                }
+            });
+
+            tvScreenMat.uniforms.uTime.value = elapsed;
+
+            const speed = 0.1;
+            const fwd   = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+            const right = new THREE.Vector3( Math.cos(yaw), 0, -Math.sin(yaw));
+
+            if (keys['KeyW'] || keys['ArrowUp'])    camera.position.addScaledVector(fwd,    speed);
+            if (keys['KeyS'] || keys['ArrowDown'])  camera.position.addScaledVector(fwd,   -speed);
+            if (keys['KeyA'] || keys['ArrowLeft'])  camera.position.addScaledVector(right,  -speed);
+            if (keys['KeyD'] || keys['ArrowRight']) camera.position.addScaledVector(right,   speed);
+
+            camera.position.x = Math.max(-9, Math.min(9, camera.position.x));
+            camera.position.z = Math.max(-4, Math.min(8, camera.position.z));
+            camera.position.y = 0.5;
+
+            camera.rotation.order = 'YXZ';
+            camera.rotation.y = yaw;
+            camera.rotation.x = pitch;
+
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
